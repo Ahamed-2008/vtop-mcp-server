@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 import os
 import time
+import math
+import tempfile
 from dataclasses import dataclass, field
 from http.cookiejar import Cookie
 from pathlib import Path
@@ -104,14 +106,25 @@ class Session:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Session":
+        if not isinstance(data, dict):
+            raise InvalidConfigurationError("Stored session must be a JSON object.")
         if data.get("version") != 1:
             raise InvalidConfigurationError("Unsupported session format version.")
         csrf = data.get("csrf_token")
         authorized_id = data.get("authorized_id")
-        if not csrf or not authorized_id:
+        if not isinstance(csrf, str) or not csrf or not isinstance(authorized_id, str) or not authorized_id:
             raise InvalidConfigurationError("Stored session is missing csrf_token or authorized_id.")
-        if data.get("established_at", 0) <= 0:
+        timestamp = data.get("established_at", 0)
+        if not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp) or timestamp <= 0:
             raise InvalidConfigurationError("Stored session has no establishment timestamp.")
+        cookies = data.get("cookies") or []
+        if not isinstance(cookies, list) or any(
+            not isinstance(c, dict) or not isinstance(c.get("name"), str)
+            or not isinstance(c.get("value"), str)
+            or any(c.get(k) is not None and not isinstance(c[k], str) for k in ("domain", "path"))
+            for c in cookies
+        ):
+            raise InvalidConfigurationError("Stored session has invalid cookies.")
         return cls(
             csrf_token=csrf,
             authorized_id=authorized_id,
@@ -123,10 +136,16 @@ class Session:
     # -- file persistence ----------------------------------------------------
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.to_dict()), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        fd, name = tempfile.mkstemp(prefix="session-", suffix=".tmp", dir=path.parent)
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(self.to_dict(), stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
         try:
             os.chmod(path, 0o600)
         except OSError:  # pragma: no cover

@@ -26,12 +26,15 @@ included here) and should not be conflated with the request layer below.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from vtop_mcp.errors import SessionExpiredError
 
 
 CSRF_PATTERN = re.compile(r'name="_csrf"\s+value="([^"]+)"')
@@ -61,6 +64,9 @@ class VtopSession:
     base_url: str
     authorized_id: str
     csrf_token: str
+    timeout: tuple[float, float] = (10.0, 30.0)
+    min_interval: float = 0.5
+    _last_request: float = 0.0
 
     def refresh_csrf(self, html: str) -> None:
         """Update csrf_token from the most recent HTML response.
@@ -75,7 +81,23 @@ class VtopSession:
 
     def post(self, path: str, data: dict) -> str:
         payload = {"authorizedID": self.authorized_id, "_csrf": self.csrf_token, **data}
-        resp = self.session.post(f"{self.base_url}{path}", data=payload)
+        delay = self.min_interval - (time.monotonic() - self._last_request)
+        if delay > 0:
+            time.sleep(delay)
+        self._last_request = time.monotonic()
+        # Inspect redirects before following them, including on write endpoints.
+        resp = self.session.post(f"{self.base_url}{path}", data=payload,
+                                 timeout=self.timeout, allow_redirects=False)
+        target = urlparse(resp.headers.get("Location", "")).path.lower()
+        final_path = urlparse(resp.url).path.lower()
+        soup = BeautifulSoup(resp.text, "lxml")
+        login_form = soup.select_one('input[type="password"], input[name="captchaStr"]')
+        if (resp.status_code == 401 or login_form is not None
+                or any(marker in target or marker in final_path
+                       for marker in ("/vtop/login", "/vtop/session/expired", "/vtop/open/page"))):
+            raise SessionExpiredError()
+        if 300 <= resp.status_code < 400:
+            raise ValueError("VTOP returned an unexpected redirect; check the portal before retrying.")
         resp.raise_for_status()
         self.refresh_csrf(resp.text)
         return resp.text
@@ -96,7 +118,7 @@ class VtopSession:
             sess.cookies.set(
                 c["name"],
                 c["value"],
-                domain=c.get("domain"),
+                domain=c.get("domain") or "",
                 path=c.get("path") or "/",
             )
         return cls(

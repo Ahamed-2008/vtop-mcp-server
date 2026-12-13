@@ -16,14 +16,21 @@ All tools are read-only except ``submit_leave``, which requires
 ``confirm=True`` before it will write a hostel leave application to VTOP.
 
 Session: the persisted login-module session file
-(``.vtop-session/session.json``, or ``$VTOP_SESSION_PATH``) is loaded once
-and reused; run ``vtop-mcp login`` (or ``docker exec -it vtop-mcp vtop-mcp
+(``.vtop-session/session.json``, or ``$VTOP_SESSION_PATH``) is watched for
+changes and reloaded between tool calls; run ``vtop-mcp login`` (or ``docker exec -it vtop-mcp vtop-mcp
 login``) to (re)authenticate.
 """
 
 from __future__ import annotations
 
 import os
+import atexit
+import sqlite3
+import threading
+
+import requests
+from vtop_mcp.errors import VTopError, AuthenticationRequiredError, SessionExpiredError
+from vtop_mcp.runtime import SessionManager, AcademicCache
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -44,30 +51,57 @@ def _session_path() -> Path:
     return Path(__file__).resolve().parent / ".vtop-session" / "session.json"
 
 
-_SESSION: vtop_tools.VtopSession | None = None
+_MANAGER = None
+_MANAGER_LOCK = threading.RLock()
+
+
+def _manager() -> SessionManager:
+    global _MANAGER
+    with _MANAGER_LOCK:
+        path = _session_path().expanduser().resolve()
+        if _MANAGER is None or _MANAGER.path != path:
+            if _MANAGER is not None:
+                _MANAGER.close()
+            _MANAGER = SessionManager(path)
+        return _MANAGER
 
 
 def _vtop() -> vtop_tools.VtopSession:
-    global _SESSION
-    if _SESSION is None:
-        _SESSION = vtop_tools.VtopSession.from_stored(_session_path())
-    return _SESSION
+    return _manager().current()
 
 
-def _run(body):
+def _cache(manager):
+    path = Path(os.environ.get("VTOP_CACHE_PATH", str(manager.path.parent / "academic-cache.sqlite3")))
+    return AcademicCache(path, ttl=manager.settings.cache_ttl)
+
+
+def _run(body, *, read_only=True, cache_tool=None, arguments=None):
+    manager = _manager()
     try:
-        return body()
-    except (FileNotFoundError, ValueError) as exc:
-        message = str(exc)
-        if "expired" in message.lower() or "hard max age" in message.lower():
-            raise ValueError(
-                "The saved VTOP session has expired. Re-run `vtop-mcp login` to authenticate."
-            ) from None
-        if "No stored VTOP session" in message:
-            raise ValueError(
-                "No saved VTOP session. Log in first: `docker exec -it vtop-mcp vtop-mcp login`."
-            ) from None
-        raise ValueError(f"VTOP request failed: {message}") from None
+        with manager.lock:
+            result = manager.execute(body, read_only=read_only)
+            if cache_tool:
+                try:
+                    _cache(manager).put(manager.result_identity, cache_tool, arguments or {}, result)
+                except (OSError, sqlite3.Error):
+                    pass  # A cache write failure must not turn a successful request into a retry.
+            return result
+    except (VTopError, FileNotFoundError):
+        raise ValueError("VTOP session unavailable. Run `vtop-mcp login` (Docker: `docker exec -it vtop-mcp vtop-mcp login`), then retry; no restart is needed.") from None
+    except requests.RequestException:
+        raise ValueError("VTOP request failed or timed out. Check the portal before retrying any write.") from None
+    except ValueError:
+        raise ValueError("VTOP returned an unexpected response; check the portal before retrying.") from None
+    except Exception:
+        raise ValueError("VTOP tool failed. Check the portal before retrying any write.") from None
+
+
+def _close_runtime():
+    if _MANAGER is not None:
+        _MANAGER.close()
+
+
+atexit.register(_close_runtime)
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +115,7 @@ def get_cgpa_credits() -> dict:
         html = vtop_tools.DashboardTools(_vtop()).get_cgpa_credits()
         return parsers.parse_cgpa_credits(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_cgpa_credits", arguments={})
 
 
 @mcp.tool()
@@ -101,7 +135,7 @@ def get_current_semester_courses() -> list:
         html = vtop_tools.DashboardTools(_vtop()).get_current_semester_courses()
         return parsers.parse_dashboard_courses(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_current_semester_courses", arguments={})
 
 
 @mcp.tool()
@@ -111,7 +145,7 @@ def get_upcoming_assignments() -> list:
         html = vtop_tools.DashboardTools(_vtop()).get_upcoming_digital_assignments()
         return parsers.parse_upcoming_assignments(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_upcoming_assignments", arguments={})
 
 
 @mcp.tool()
@@ -150,7 +184,7 @@ def get_timetable(semester_sub_id: str | None = None) -> dict:
         html = vtop_tools.AcademicsTools(_vtop()).get_timetable(semester_sub_id)
         return parsers.parse_timetable(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_timetable", arguments={'semester_sub_id': semester_sub_id})
 
 
 @mcp.tool()
@@ -164,7 +198,7 @@ def get_attendance(semester_sub_id: str | None = None) -> list:
         html = vtop_tools.AcademicsTools(_vtop()).get_attendance(semester_sub_id)
         return parsers.parse_attendance(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_attendance", arguments={'semester_sub_id': semester_sub_id})
 
 
 @mcp.tool()
@@ -176,7 +210,7 @@ def get_curriculum() -> str:
         html = vtop_tools.AcademicsTools(_vtop()).get_curriculum()
         return " ".join(BeautifulSoup(html, "lxml").get_text(" ", strip=True).split())[:5000]
 
-    return _run(body)
+    return _run(body, cache_tool="get_curriculum", arguments={})
 
 
 @mcp.tool()
@@ -189,7 +223,7 @@ def get_curriculum_category(category_id: str) -> list:
         html = vtop_tools.AcademicsTools(_vtop()).get_curriculum_category(category_id)
         return parsers.parse_generic_table(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_curriculum_category", arguments={'category_id': category_id})
 
 
 @mcp.tool()
@@ -201,7 +235,7 @@ def get_course_page() -> list:
         html = vtop_tools.AcademicsTools(_vtop()).get_course_page()
         return parsers.parse_generic_table(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_course_page", arguments={})
 
 
 @mcp.tool()
@@ -220,7 +254,7 @@ def get_course_detail(semester: str, course_id: str, course_type: str) -> dict:
             "modules": parsers.parse_generic_table(str(tables[1])) if len(tables) > 1 else [],
         }
 
-    return _run(body)
+    return _run(body, cache_tool="get_course_detail", arguments={'semester': semester, 'course_id': course_id, 'course_type': course_type})
 
 
 @mcp.tool()
@@ -237,7 +271,7 @@ def get_academic_calendar(sem_sub_id: str, cal_date: str, class_group_id: str = 
         )
         return parsers.parse_generic_table(html)
 
-    return _run(body)
+    return _run(body, cache_tool="get_academic_calendar", arguments={'sem_sub_id': sem_sub_id, 'cal_date': cal_date, 'class_group_id': class_group_id})
 
 
 @mcp.tool()
@@ -250,7 +284,7 @@ def get_semester_date_range(sem_sub_id: str) -> dict:
         text = " ".join(BeautifulSoup(html, "lxml").get_text(" ", strip=True).split())
         return {"raw": text[:1000]}
 
-    return _run(body)
+    return _run(body, cache_tool="get_semester_date_range", arguments={'sem_sub_id': sem_sub_id})
 
 
 @mcp.tool()
@@ -348,7 +382,7 @@ def get_exam_schedule(semester_sub_id: str | None = None) -> list:
         sem = _semester(exam, _EXAM_MENUS["get_exam_schedule"], semester_sub_id)
         return parsers.parse_exam_schedule(exam.get_exam_schedule(sem))
 
-    return _run(body)
+    return _run(body, cache_tool="get_exam_schedule", arguments={'semester_sub_id': semester_sub_id})
 
 
 @mcp.tool()
@@ -359,7 +393,7 @@ def get_digital_assignments(semester_sub_id: str | None = None) -> list:
         sem = _semester(exam, _EXAM_MENUS["get_digital_assignments"], semester_sub_id)
         return parsers.parse_digital_assignments(exam.get_digital_assignments(sem))
 
-    return _run(body)
+    return _run(body, cache_tool="get_digital_assignments", arguments={'semester_sub_id': semester_sub_id})
 
 
 @mcp.tool()
@@ -374,7 +408,7 @@ def get_grades(semester_sub_id: str | None = None) -> list:
         sem = _semester(exam, _EXAM_MENUS["get_grades"], semester_sub_id)
         return parsers.parse_grades(exam.get_grades(sem))
 
-    return _run(body)
+    return _run(body, cache_tool="get_grades", arguments={'semester_sub_id': semester_sub_id})
 
 
 @mcp.tool()
@@ -388,7 +422,7 @@ def get_marks(semester_sub_id: str | None = None) -> list:
         sem = _semester(exam, _EXAM_MENUS["get_marks"], semester_sub_id)
         return parsers.parse_marks(exam.get_marks(sem))
 
-    return _run(body)
+    return _run(body, cache_tool="get_marks", arguments={'semester_sub_id': semester_sub_id})
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +518,63 @@ def submit_leave(
         text = " ".join(BeautifulSoup(html, "lxml").get_text(" ", strip=True).split())
         return text[:2000]
 
-    return _run(body)
+    return _run(body, read_only=False)
+
+
+# Explicit metadata envelope for offline academic snapshots. Existing tools stay live.
+_CACHE_TOOLS = {name: globals()[name] for name in ['get_cgpa_credits', 'get_current_semester_courses', 'get_upcoming_assignments', 'get_timetable', 'get_attendance', 'get_curriculum', 'get_curriculum_category', 'get_course_page', 'get_course_detail', 'get_academic_calendar', 'get_semester_date_range', 'get_exam_schedule', 'get_digital_assignments', 'get_grades', 'get_marks']}
+
+
+@mcp.tool()
+def get_cached_academic_data(tool_name: str, arguments: dict | None = None, refresh: bool = False) -> dict:
+    """Read a saved academic snapshot, optionally refreshing first.
+
+    tool_name must name a supported academic read tool (attendance, marks,
+    timetable, CGPA, courses, curriculum, calendar, grades or assignments).
+    arguments uses that tool's normal argument names. Returns data, UTC
+    last_synced_at, stale and session_available (null means unprobed).
+    Cache-only access makes no portal requests. Missing/deleted identity files
+    cannot select cached records. This server serves one operator account.
+    """
+    import inspect
+    if tool_name not in _CACHE_TOOLS:
+        raise ValueError("Unsupported academic cache tool.")
+    tool = _CACHE_TOOLS[tool_name]
+    try:
+        bound = inspect.signature(tool).bind(**(arguments or {}))
+        bound.apply_defaults()
+    except TypeError:
+        raise ValueError("Arguments do not match the academic tool.") from None
+    manager = _manager()
+    try:
+        with manager.lock:
+            owner = manager.identity()
+            available = None
+            failed = False
+            if refresh:
+                try:
+                    tool(**bound.arguments)
+                    available = True
+                except ValueError:
+                    failed = True
+                    try:
+                        manager.current()
+                    except (AuthenticationRequiredError, SessionExpiredError):
+                        available = False
+            else:
+                try:
+                    manager.current()
+                except (AuthenticationRequiredError, SessionExpiredError):
+                    available = False
+            # Never return the previous account's data after a login switch.
+            if manager.identity() != owner:
+                raise ValueError("VTOP account changed during refresh; retry for the current account.")
+            return _cache(manager).get(owner, tool_name, dict(bound.arguments),
+                                       session_available=available, refresh_failed=failed)
+    except VTopError:
+        raise ValueError("A readable saved VTOP session is required to identify cached data. Re-run `vtop-mcp login`.") from None
+    except (OSError, sqlite3.Error):
+        raise ValueError("Academic cache is unavailable.") from None
 
 
 # ---------------------------------------------------------------------------

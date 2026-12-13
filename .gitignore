@@ -1,5 +1,6 @@
 .venv/
 .vtop-session/
+academic-cache.sqlite3*
 .env
 # raw VTOP captures may hold live session tokens -- sanitized fixtures are the committed ground truth
 vtop-endpoint-discovery/captures/

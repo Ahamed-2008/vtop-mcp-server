@@ -96,16 +96,19 @@ async def _fetch_image_challenge(client: VTOPClient) -> LoginChallenge:
     )
 
 
-async def run(settings: Settings, username: str, password: str, manual_captcha: str) -> int:
+async def run(settings: Settings, username: str, password: str, manual_captcha: str, *, single_attempt: bool = False) -> int:
     configure_logging(settings.log_level)
     redactor = Redactor()
     metrics = Metrics()
     client = VTOPClient(settings, metrics, redactor)
     auth = AuthManager(client, settings, metrics, redactor)
+    attempts = 1 if single_attempt else MAX_LOGIN_ATTEMPTS
     try:
-        for attempt in range(1, MAX_LOGIN_ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
             try:
-                challenge = await _fetch_image_challenge(client)
+                challenge = await client.initialize() if single_attempt else await _fetch_image_challenge(client)
+                if challenge.requires_browser:
+                    return 1
             except VTopError as exc:
                 log.warning(
                     "Could not fetch the login challenge (attempt %d/%d): %s",
@@ -146,7 +149,7 @@ async def run(settings: Settings, username: str, password: str, manual_captcha: 
             return 0
 
         console.print(
-            f"[red]Automated login failed after {MAX_LOGIN_ATTEMPTS} attempts. "
+            f"[red]Automated login failed after {attempts} attempts. "
             "Check VTOP reachability or solve the CAPTCHA manually with `vtop-mcp login`.[/red]"
         )
         return 1
@@ -174,7 +177,10 @@ def main(argv=None) -> int:
         return 2
 
     manual_captcha = os.environ.get("VTOP_CAPTCHA", "").strip()
-    return asyncio.run(run(settings, username, password, manual_captcha))
+    import sys
+    args = sys.argv[1:] if argv is None else argv
+    return asyncio.run(run(settings, username, password, manual_captcha,
+                           single_attempt="--single-attempt" in args))
 
 
 if __name__ == "__main__":

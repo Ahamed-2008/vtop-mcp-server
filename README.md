@@ -1,13 +1,15 @@
 # vtop-mcp-server
 
 A secure **Model Context Protocol (MCP)** server that gives an AI assistant a
-**read-only**, structured interface to **the authenticated student's own VIT
+structured interface to **the authenticated student's own VIT
 VTOP account**.
 
-- **Read-only.** Only GET (pages) and POST (read-only data queries) requests
-  are made. No tool can create, submit, or mutate anything in VTOP.
-- **Manual CAPTCHA only.** VTOP requires a CAPTCHA at login. This server never
-  bypasses it — a human solves it once during `vtop-mcp login` (see Security).
+- **Read-mostly.** Academic tools read data; the active server also exposes
+  `submit_leave`, which writes only with explicit `confirm=True` and is never
+  automatically replayed.
+- **Interactive login by default.** Use `vtop-mcp login` for CAPTCHA login.
+  Optional best-effort runtime OCR login is disabled by default; browser
+  challenges and rejected login attempts fall back to manual login.
 - **Own-account only.** Every data request is bound to the session's
   `authorizedID`, which is extracted from VTOP itself and can never be
   supplied by a caller.
@@ -16,7 +18,7 @@ VTOP account**.
   that VTOP does not provide (e.g. VTOP's current-credits endpoint has no GPA;
   the CGPA tool omits it).
 
-## Tools
+## Legacy tools (`vtop-mcp serve`)
 
 | Tool | Returns |
 | --- | --- |
@@ -66,9 +68,14 @@ python -m mcp_server
 ```
 
 This serves the second-generation tool surface (MCP **stdio**, mcp SDK 2.x
-`MCPServer`) with 12 tools — dashboard/academics/examinations/HRMS directory/
-hostel leave. The legacy service layer still runs under `vtop-mcp serve`
-(8 tools) and is kept for backward compatibility and its test suite.
+`MCPServer`) covering dashboard/academics/examinations/HRMS directory/hostel
+leave and persistent academic snapshots. The legacy service layer still runs
+under `vtop-mcp serve` and is kept for backward compatibility and its test suite.
+
+The active server reloads renewed session files without restarting, serializes
+multi-step requests, and can return saved academic data with freshness metadata
+through `get_cached_academic_data`. See [session lifecycle and deployment notes](docs/session-lifecycle.md)
+for recovery options, supported cached tools and limitations.
 
 This serves MCP **stdio** — the standard transport used by Claude Desktop,
 opencode, and others.
@@ -86,6 +93,32 @@ Example MCP client configuration (opencode / Claude Desktop):
   }
 }
 ```
+
+## Prompt for a CAPTCHA on demand
+
+In a separate Linux or macOS terminal, run the following from the checkout
+after installing the project in editable mode. Keep the terminal open.
+
+```bash
+export VTOP_SESSION_PATH="$PWD/.vtop-session/session.json"
+vtop-mcp watch
+```
+
+Enter your username and password once per watcher process. If already set,
+`VTOP_USERNAME` and `VTOP_PASSWORD` supply them instead. When a live read
+needs a login, the watcher opens the image and waits for you to enter the
+CAPTCHA in that terminal. Use `--no-open` to display only the file path.
+A blank line cancels. Press Ctrl+C to stop watching.
+
+The active server waits up to 90 seconds and retries the read once for the
+same account. Set the MCP client timeout above that window plus network time.
+During the wait, call `get_cached_academic_data` with `refresh=false` for a
+previous snapshot. Browser verification requires separate manual login.
+
+For Docker, run the watcher on the host using the bind mount below and the
+same VTOP origin. Both processes need read/write access as the same user
+on a filesystem that supports shared file locks. The watcher takes priority
+over runtime OCR. Leave both OCR options disabled for manual entry only.
 
 ## Other commands
 
@@ -108,19 +141,33 @@ live in a local, gitignored `.env` and are injected at runtime — they are
 
 docker build -t vtop-mcp .
 docker run -d --name vtop-mcp \
-  -p 3000:3000 \
+  -p 127.0.0.1:3000:3000 \
   --env-file ./.env \
   -v "$(pwd)/.vtop-session:/app/.vtop-session" \
   vtop-mcp
 ```
 
-The container exposes the MCP server at `http://<host>:3000/mcp` (Streamable
-HTTP transport).
+The container exposes the MCP server at `http://127.0.0.1:3000/mcp` (Streamable
+HTTP transport). Remote access requires an authenticated private ingress; the
+gateway itself does not isolate multiple users.
 
-### Manual login (CAPTCHA shown on the host)
+### Manual login in the Docker terminal
 
-VTOP's CAPTCHA cannot be solved automatically, so login is an interactive,
-one-time step. The helper runs `vtop-mcp login` inside the container and
+After rebuilding the image and recreating the container, run:
+
+```bash
+docker exec -it vtop-mcp vtop-mcp login
+```
+
+Chafa automatically draws the built-in CAPTCHA in the interactive terminal
+before you type the answer. Use a wide terminal with a Unicode font for clarity.
+This also works with `docker exec -it vtop-mcp vtop-mcp watch`. Redirected
+output and `--no-open` skip terminal rendering. Browser challenges still
+require a browser.
+
+### Open a separate window on the host
+
+Manual login is the default. The helper runs `vtop-mcp login` inside the container and
 auto-opens each CAPTCHA image on the host as it appears:
 
 ```bash
@@ -132,6 +179,7 @@ shared volume) and are cleaned up when the helper exits. Requires an
 `xdg-open`-capable Linux desktop (fallback prints the image path).
 Re-run whenever the session expires (`vtop-mcp status` in the container shows
 `session_valid=false`).
+The running MCP server picks up the new session file without a restart.
 
 ## Configuration (environment variables)
 
@@ -143,8 +191,11 @@ All optional; defaults in parentheses.
 | `VTOP_INITIAL_URL` | Auth entry page (path only) | `/vtop/open/page` |
 | `VTOP_ENABLE_LOGIN` | Allow the interactive login flow | `true` |
 | `VTOP_SESSION_PATH` | Where the session file is stored | `.vtop-session/session.json` |
-| `VTOP_SESSION_TTL` | TTL (s) after which a liveness probe is forced | `3600` |
+| `VTOP_SESSION_TTL` | Legacy server TTL (s) after which a liveness probe is forced | `3600` |
 | `VTOP_CACHE_TTL` | TTL (s) for cached read-only data | `120` |
+| `VTOP_CACHE_PATH` | Active server's private SQLite academic snapshots | Beside the session file |
+| `VTOP_RUNTIME_AUTOLOGIN` | Active server's bounded runtime login recovery | `false` |
+| `VTOP_OCR_AUTOLOGIN` | Existing Docker startup OCR login attempt | `false` |
 | `VTOP_TIMEOUT_CONNECT/READ/WRITE/POOL` | httpx timeouts (s) | `10/30/10/10` |
 | `VTOP_RETRY_ATTEMPTS` | Transient-error retries (auth reqs never retried) | `2` |
 | `VTOP_REQUEST_RATE` | Approx. max requests/sec toward VTOP | `2` |
@@ -158,10 +209,9 @@ credentials.
 
 ## Security model
 
-- **Manual CAPTCHA is a deliberate boundary** — VTOP login is impossible
-  without a human solving it; the server keeps it that way. There is
-  **no CAPTCHA bypass, solver, or token reuse** anywhere. A session expires and
-  the operator re-runs `vtop-mcp login`.
+- **Interactive fallback.** Default recovery asks the operator to re-run
+  `vtop-mcp login`. Opt-in runtime OCR makes one attempt, stops on a browser
+  challenge or rejection, and uses a shared 60-second failure cooldown.
 - **Secrets are never logged.** A logging `Redactor` masks CSRF tokens, UUIDs,
   cookies, `authorizedID`, the username, `Authorization`/`Cookie` headers, and
   CAPTCHA values. See `vtop_mcp/redaction.py`.
@@ -172,15 +222,15 @@ credentials.
   ownership-only permissions and have a hard 6‑hour maximum age.
 - **Login may be disabled** with `VTOP_ENABLE_LOGIN=false`, in which case only a
   previously established session can be used.
-- **Rate limiting + retries** protect VTOP; authentication requests are never
-  retried and authorization rejection is detected eagerly (a `/vtop/login`
-  redirect on a data query maps to `SESSION_EXPIRED`).
+- **Bounded requests.** The active server applies rate limiting and timeouts.
+  An authentication-rejected read may be replayed once after session recovery;
+  writes and transport failures are not automatically replayed.
 
 ## Development
 
 ```bash
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/python -m pytest -q        # 120 tests
+.venv/bin/python -m pytest -q
 ```
 
 The test suite runs against a **mock VTOP server** (`mock_vtop/server.py`) that

@@ -15,6 +15,7 @@ import binascii
 import getpass
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -95,10 +96,30 @@ def _render_captcha(challenge, settings: Settings) -> Optional[Path]:
     except OSError:  # pragma: no cover
         return None
 
-    opener = shutil.which("xdg-open") or shutil.which("open")
-    if args_auto_open() and opener:
-        subprocess_run([opener, path])
+    if args_auto_open():
+        _display_captcha(path)
     return Path(path)
+
+
+def _display_captcha(path: str) -> None:
+    desktop = sys.platform == "darwin" or os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")
+    if desktop:
+        opener = shutil.which("xdg-open") or shutil.which("open")
+        if opener:
+            subprocess_run([opener, path])
+            return
+
+    # Render synchronously so the prompt appears below the image in docker exec -it.
+    if sys.stdout.isatty() and (viewer := shutil.which("chafa")):
+        try:
+            subprocess.run(
+                [viewer, "--format=symbols", "--symbols=block", path],
+                stdin=subprocess.DEVNULL,
+                check=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            console.print("Could not display the CAPTCHA. Open the file below.")
 
 
 _args_auto_open: bool = True
@@ -109,12 +130,113 @@ def args_auto_open() -> bool:
 
 
 def subprocess_run(cmd: list[str]) -> None:
-    import subprocess
-
     try:
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:  # pragma: no cover
         pass
+
+
+async def _answer_request(settings, username, password, marker, ticket):
+    """Submit the operator's answer once, using the exact displayed challenge."""
+    import select
+    import time
+    from .handoff import revision
+    from .vtop.session import Session
+
+    path = settings.resolved_session_path
+    expected, expires = ticket.split()
+    deadline = float(expires)
+
+    def pending():
+        return (time.time() < deadline and marker.exists()
+                and marker.read_text() == ticket
+                and revision(path, settings.base_url) == expected)
+
+    if not pending():
+        return
+    previous = Session.load(path)
+    if previous and previous.username and previous.username.casefold() != username.casefold():
+        console.print("Saved account differs from the watcher account. Use manual login.")
+        return
+    client = VTOPClient(settings, Metrics(), Redactor())
+    image = None
+    try:
+        async with asyncio.timeout(max(0, deadline - time.time())):
+            challenge = await client.initialize()
+            if challenge.requires_browser:
+                console.print("VTOP requires browser verification. Complete login manually.")
+                return
+            if not pending():
+                return
+            image = _render_captcha(challenge, settings)
+            if image is None:
+                raise CaptchaRequiredError("No image available.")
+            console.print("CAPTCHA image file:", str(image), markup=False)
+            console.print("Type the CAPTCHA and press Enter, or leave blank to cancel.")
+            while pending():
+                if select.select([sys.stdin], [], [], 0)[0]:
+                    answer = sys.stdin.readline()
+                    if not answer:
+                        raise EOFError
+                    answer = answer.strip()
+                    if not answer or not pending():
+                        return
+                    session = await client.submit_login(challenge, username, password, answer)
+                    if previous and session.authorized_id != previous.authorized_id:
+                        console.print("Account changed. The saved session was left untouched.")
+                        return
+                    if pending():
+                        session.save(path)
+                        console.print("Signed in. The pending read can resume.")
+                    return
+                await asyncio.sleep(0.15)
+            console.print("Prompt expired or cancelled.")
+    finally:
+        if image:
+            image.unlink(missing_ok=True)
+        await client.close()
+
+
+async def _watch(args):
+    import httpx
+    from .handoff import request_path, watcher_lock
+
+    global _args_auto_open
+    _args_auto_open = not args.no_open
+    settings = _settings()
+    if os.name != "posix" or not sys.stdin.isatty() or not settings.enable_login:
+        console.print("Use an interactive Linux or macOS terminal with login enabled.")
+        return 2
+    path = settings.resolved_session_path
+    marker = request_path(path)
+    try:
+        with watcher_lock(path):
+            username = os.environ.get("VTOP_USERNAME", "").strip() or input("VTOP username: ").strip()
+            password = os.environ.get("VTOP_PASSWORD") or getpass.getpass("VTOP password: ")
+            if not username or not password:
+                return 2
+            console.print("Waiting for VTOP login requests. Press Ctrl+C to stop.")
+            while True:
+                try:
+                    ticket = marker.read_text()
+                except FileNotFoundError:
+                    await asyncio.sleep(0.2)
+                    continue
+                try:
+                    await _answer_request(settings, username, password, marker, ticket)
+                except (VTopError, httpx.HTTPError, OSError, ValueError):
+                    console.print("Login failed or timed out. Check your login and retry the read.")
+                finally:
+                    try:
+                        if marker.read_text() == ticket:
+                            marker.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+    except BlockingIOError:
+        console.print("A watcher is already running for this session.")
+        return 2
+    except EOFError:
+        return 0
 
 
 async def _login(args: argparse.Namespace) -> int:
@@ -213,9 +335,12 @@ def _prompt_captcha(challenge, settings: Settings) -> str:
     if image_path is not None:
         console.print(
             f"[cyan]CAPTCHA image saved to[/cyan] {image_path}\n"
-            "[cyan]Open it and type the characters below. It is never stored or logged.[/cyan]"
+            "[cyan]Type the characters shown in the image.[/cyan]"
         )
-        captcha = input("CAPTCHA: ").strip()
+        try:
+            captcha = input("CAPTCHA: ").strip()
+        finally:
+            image_path.unlink(missing_ok=True)
     else:
         console.print("[yellow]VTOP did not return an image CAPTCHA to this client.[/yellow]")
         raise CaptchaRequiredError("No CAPTCHA image could be obtained from VTOP.")
@@ -259,6 +384,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("serve", help="Run the MCP server over stdio (default MCP transport).")
+    watch = sub.add_parser("watch", help="Prompt for a CAPTCHA when an MCP read needs login.")
+    watch.add_argument("--no-open", action="store_true", help="Print the image path only.")
     p_login = sub.add_parser("login", help="Bootstrap an authenticated session (manual CAPTCHA).")
     p_login.add_argument("--username", help="VTOP username (prompted if omitted).")
     p_login.add_argument("--password", help="VTOP password. Prefer the prompt; avoid shell history.")
@@ -273,7 +400,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 130
 
 
-_DISPATCH = {"serve": _serve, "login": _login, "logout": _logout, "status": _status}
+_DISPATCH = {"watch": _watch, "serve": _serve, "login": _login, "logout": _logout, "status": _status}
 
 
 if __name__ == "__main__":  # pragma: no cover
